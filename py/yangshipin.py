@@ -51,6 +51,18 @@ ext 可选：
   代理滚动缓冲(proxy) 与 官方直连 302(redirect) 之间切换
 - 入口：live(直播 M3U) / site(点播分类+详情) / diag 三种模式共用同一份频道表
 - 依赖：纯标准库，内置纯 Python AES-256-GCM 与 RSA-OAEP，不需要装加解密包
+
+v11.2 适配说明（相对 ysp-live v9.5 基线的增量）：
+- 限流分类对齐：jce/bk 的「过于频繁」统一升为 RateLimitedError，「地区/版权」升为
+  版权受限 RuntimeError，交由上层决定退避/换源/重取（此前 jce 侧不分类，
+  _refresh_native 的 except RateLimitedError 永不触发，切 bk 是死代码）
+- ALIAS_MAP(38 条) + _canon_slug：外部 M3U/配置写长名(xinjiangws/cctv16hd/…)、
+  大写、带 .m3u8、带前后斜杠都能落到正确频道
+- _native_throttle：jce 两次调用至少隔 0.7s±0.25s，对齐 v11.2 ApiFlowLimiter
+- DNS 解析纳入超时：出网期间压住 socket 默认超时，真机 DNS 抖动不再把
+  单次 refresh 拖到 28s+
+- 刻意未移植：LiveTimeline(本源自有 seq 单调计数 + SWR 兜底已覆盖同样目标)、
+  relay 令牌/分片中继、ffmpeg/ysp-engine.js 伴生引擎（爬虫上下文无 subprocess/端口）
 """
 
 import base64, gzip, hashlib, hmac as _hmac, http.cookiejar, json, os, random, re, socket, struct, threading, time
@@ -71,8 +83,12 @@ except ImportError:
 # 只 print 到 stdout, 不写文件. TVBox 一般看不到 stdout, 等于静默.
 
 def _log(msg):
+ # 注意：这里不能直接用 print(flush=True)——daemon 刷新线程在解释器 shutdown
+ # 阶段持有 stdout 缓冲锁时，主线程退出会触发 native crash
+ # (_enter_buffered_busy / segfault，本地 python3 实测复现)。
+ # 改用 os.write(2, ...) 直写 stderr：原子写、不经过 BufferedWriter 缓冲锁。
  try:
-  print('[ysp] ' + msg, flush=True)
+  os.write(2, ('[ysp] %s\n' % msg).encode('utf-8', 'replace'))
  except Exception:
   pass
 
@@ -258,6 +274,26 @@ def _unwrap(data):
  return rc.get(1) or b''
 
 
+# 复用 v11.2 的类目划分：限流/版权封锁与「真无数据」必须分开，
+# 否则播放器一看到 503 就退避耗尽断流，而实际等 3-5 秒就能恢复。
+_RATE_LIMIT_MARKS = ('过于频繁', '请稍后再试', '频繁', '限流', '访问过热', 'too many')
+_RIGHTS_MARKS = ('地区', '版权', '暂停提供直播', '暂不提供', '未授权', '不受理')
+
+
+class RateLimitedError(RuntimeError):
+ pass
+
+
+def _is_rate_limit(msg):
+ text = str(msg or '')
+ return any(m in text for m in _RATE_LIMIT_MARKS)
+
+
+def _is_rights_restricted(msg):
+ text = str(msg or '')
+ return any(m in text for m in _RIGHTS_MARKS)
+
+
 class DeadHostError(RuntimeError):
  pass
 
@@ -277,7 +313,16 @@ def jce_timeshift_url(pid, sid, start, end, stream='fhd'):
  if not resp_body: raise RuntimeError('bad response')
  m = R(resp_body).struct()
  err = m.get(0, 0)
- if err != 0: raise RuntimeError(m.get(1, 'errCode=%s' % err))
+ if err != 0:
+  reason = m.get(1, 'errCode=%s' % err)
+  # 与 bk_playurls 保持同一套分类口径：限流是"临时不可用"（必须退避/换源），
+  # 版权封锁是"真不可用"（换源也没用）。不分类的话 _refresh_native 的
+  # except RateLimitedError 永远不会被触发，"jce 限流立刻切 bk"就是死代码。
+  if _is_rate_limit(reason):
+   raise RateLimitedError('jce 限流: %s' % reason)
+  if _is_rights_restricted(reason):
+   raise RuntimeError('jce 版权受限: %s' % reason)
+  raise RuntimeError(reason)
  url = m.get(2, '')
  if not url: raise RuntimeError('empty m3u8')
  if 'liverecord.video.cloud.cctv.com' in url:
@@ -390,7 +435,14 @@ def bk_playurls(channel_id, live_pid, defn='fhd'):
   raise RuntimeError('bk HTTP %d' % st)
  p = json.loads(body.decode('utf-8', 'replace'))
  if int(p.get('iretcode', -1)) != 0:
-  raise RuntimeError('iretcode=%s %s' % (p.get('iretcode'), p.get('errinfo', '')))
+  reason = str(p.get('errinfo', '') or '')
+  # v11.2：版权封锁是"真不可用"（换源也没用），限流是"临时不可用"（必须退避重试），
+  # 两者都从通用 RuntimeError 里拆出来，交由上层决定冷却/换源/重取
+  if _is_rate_limit(reason):
+   raise RateLimitedError('bk 限流: %s' % reason)
+  if _is_rights_restricted(reason):
+   raise RuntimeError('bk 版权受限: %s' % reason)
+  raise RuntimeError('iretcode=%s %s' % (p.get('iretcode'), reason))
  urls = []
  if p.get('playurl'): urls.append(p['playurl'])
  bu = p.get('backurl_list') or p.get('backurlList') or p.get('backurl')
@@ -766,8 +818,8 @@ def _inv_mix_columns(s):
   s[4 * c + 1] = _mul(a0, 9) ^ _mul(a1, 14) ^ _mul(a2, 11) ^ _mul(a3, 13)
   s[4 * c + 2] = _mul(a0, 13) ^ _mul(a1, 9) ^ _mul(a2, 14) ^ _mul(a3, 11)
   s[4 * c + 3] = _mul(a0, 11) ^ _mul(a1, 13) ^ _mul(a2, 9) ^ _mul(a3, 14)
-def aes256_encrypt_block(key: bytes, block: bytes) -> bytes:
- rk = _aes256_key_schedule(key)
+def _aes256_encrypt_block_rk(rk, block: bytes) -> bytes:
+ # rk 为已展开的轮密钥；对同一 key 多次调用时省去重复 key schedule
  s = bytearray(block)
  _add_round_key(s, rk[0])
  for rnd in range(1, 14):
@@ -779,6 +831,8 @@ def aes256_encrypt_block(key: bytes, block: bytes) -> bytes:
  _shift_rows(s)
  _add_round_key(s, rk[14])
  return bytes(s)
+def aes256_encrypt_block(key: bytes, block: bytes) -> bytes:
+ return _aes256_encrypt_block_rk(_aes256_key_schedule(key), block)
 def aes256_decrypt_block(key: bytes, block: bytes) -> bytes:
  rk = _aes256_key_schedule(key)
  s = bytearray(block)
@@ -823,34 +877,38 @@ def _ghash(h: int, aad: bytes, ct: bytes) -> int:
 def _inc32(block: bytes) -> bytes:
  ctr = int.from_bytes(block[12:], 'big')
  return block[:12] + (ctr + 1 & 4294967295).to_bytes(4, 'big')
-def _gctr(key: bytes, icb: bytes, data: bytes) -> bytes:
+def _gctr_rk(rk, icb: bytes, data: bytes) -> bytes:
  out = bytearray()
  cb = icb 
  for i in range(0, len(data), 16):
-  ks = aes256_encrypt_block(key, cb)
+  ks = _aes256_encrypt_block_rk(rk, cb)
   chunk = data[i:i + 16]
   out += bytes((a ^ b for a, b in zip(chunk, ks)))
   cb = _inc32(cb)
  return bytes(out)
+def _gctr(key: bytes, icb: bytes, data: bytes) -> bytes:
+ return _gctr_rk(_aes256_key_schedule(key), icb, data)
 def aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b'') -> bytes:
  assert len(key) == 32 and len(nonce) == 12 
- h = int.from_bytes(aes256_encrypt_block(key, b'\x00' * 16), 'big')
+ rk = _aes256_key_schedule(key)
+ h = int.from_bytes(_aes256_encrypt_block_rk(rk, b'\x00' * 16), 'big')
  j0 = nonce + b'\x00\x00\x00\x01'
- ct = _gctr(key, _inc32(j0), plaintext)
+ ct = _gctr_rk(rk, _inc32(j0), plaintext)
  s = _ghash(h, aad, ct).to_bytes(16, 'big')
- tag = bytes((a ^ b for a, b in zip(aes256_encrypt_block(key, j0), s)))
+ tag = bytes((a ^ b for a, b in zip(_aes256_encrypt_block_rk(rk, j0), s)))
  return ct + tag 
 def aes_gcm_decrypt(key: bytes, nonce: bytes, ct_and_tag: bytes, aad: bytes = b'') -> bytes:
  if len(ct_and_tag) < 16:
   raise ValueError('AES-GCM payload too short')
  ct, tag = (ct_and_tag[:-16], ct_and_tag[-16:])
- h = int.from_bytes(aes256_encrypt_block(key, b'\x00' * 16), 'big')
+ rk = _aes256_key_schedule(key)
+ h = int.from_bytes(_aes256_encrypt_block_rk(rk, b'\x00' * 16), 'big')
  j0 = nonce + b'\x00\x00\x00\x01'
  s = _ghash(h, aad, ct).to_bytes(16, 'big')
- expect = bytes((a ^ b for a, b in zip(aes256_encrypt_block(key, j0), s)))
+ expect = bytes((a ^ b for a, b in zip(_aes256_encrypt_block_rk(rk, j0), s)))
  if not _hmac.compare_digest(tag, expect):
   raise ValueError('AES-GCM decrypt failed')
- return _gctr(key, _inc32(j0), ct)
+ return _gctr_rk(rk, _inc32(j0), ct)
 def _mgf1_sha256(seed: bytes, length: int) -> bytes:
  out = bytearray()
  counter = 0 
@@ -1121,6 +1179,44 @@ def _root_headers(version):
   'X-Timestamp': str(int(time.time() * 1000)), 'X-Version': version, 'UID': 'ROOT',
   'Referer': 'api.cctv.cn', 'User-Agent': CAST_UA, 'appChannel': 'ROOT',
   'Connection': 'Keep-Alive', 'Accept-Encoding': 'gzip'}
+
+
+# ---- 错误分类（v9.5 移植）：区分「会话核心 400」「控制面 400」「会话失效」「身份可恢复」 ----
+# 会话核心端点真正返回 400 才意味着当前会话不可用；控制面端点（dictionary/cloud_get 等）
+# 的 400 只影响该次旁路上报。另外 CastError 文本会拼接上游响应体前若干字节，
+# 裸子串 ' 400' 可能被响应体内容误命中，故必须带端点上下文限定。
+
+# 出现 400 即视为投屏会话链路本身出问题的端点
+_CAST_SESSION_CORE_ENDPOINTS = ('app/start', 'live/v1/01', 'live/v1/02', 'vdn', 'heartbeat')
+# 控制面端点：400 不必然意味着会话失效
+_CAST_CONTROL_PLANE_ENDPOINTS = (
+ 'app/start', 'dictionary', 'app event', 'page event', 'cloud_get', 'cloud get', 'cloud_register')
+
+
+def _has_http_400(lower):
+ return 'http 400' in lower or 'status=400' in lower
+
+
+def _is_session_core_http_400(lower):
+ return _has_http_400(lower) and any(n in lower for n in _CAST_SESSION_CORE_ENDPOINTS)
+
+
+def _is_control_plane_http_400(lower):
+ return _has_http_400(lower) and any(n in lower for n in _CAST_CONTROL_PLANE_ENDPOINTS)
+
+
+def _is_session_invalidating_error(message):
+ """当前会话已不可用，必须重建会话（rotate）后重试。"""
+ lower = str(message).lower()
+ return ('app/start' in lower or 'decrypt' in lower or 'session_key' in lower
+  or 'missing encrypted session key' in lower or _is_session_core_http_400(lower))
+
+
+def _is_identity_recoverable_error(message):
+ """该错误可通过重建身份/会话恢复（比 session_invalidating 更宽）。"""
+ lower = str(message).lower()
+ return (_is_session_invalidating_error(message) or _is_control_plane_http_400(lower)
+  or 'upstream m3u8 http 400' in lower or 'upstream m3u8 http 401' in lower)
 
 
 # ==== 数据结构 ====
@@ -2561,7 +2657,9 @@ class CastResolver(object):
     entry = self._resolve_once(sess, channel, live_id)
    except CastError as err:
     txt = str(err)
-    if 'HTTP 400' in txt or ' 400' in txt:
+    # 仅当「会话核心端点」确实返回 400 时才轮换设备身份；
+    # 旧实现用裸子串 ' 400'，会被上游响应体里出现的 " 400" 误命中。
+    if _is_session_core_http_400(txt.lower()) or _is_control_plane_http_400(txt.lower()):
      try:
       self.rotate_device_on_400(txt[:120])
      except Exception:
@@ -2602,9 +2700,13 @@ class CastResolver(object):
  @staticmethod
  def _session_invalid(err):
   text = str(err)
-  marks = ('app/start', 'AES-GCM decrypt', 'session_key', 'HTTP 400', 'HTTP 401',
+  marks = ('app/start', 'AES-GCM decrypt', 'session_key', 'HTTP 401',
    'HTTP 403', 'missing videos', 'no usable URL', 'missing appSecret')
-  return any(m in text for m in marks)
+  if any(m in text for m in marks):
+   return True
+  # HTTP 400 走带端点上下文的分类判断（v9.5 移植），
+  # 不再把任意含 '400' 的报文当成会话失效。
+  return _is_session_invalidating_error(text)
 
  def prepare(self, channels=None):
   """取消启动预热(v9.4)：只建单设备池会话，不拉频道。"""
@@ -2703,9 +2805,10 @@ CHANNELS = [
  ('shanxiws', '山西卫视', '2025560803', '600190407', 'fhd', None),
  ('qhws', '青海卫视', '2025559103', '600190406', 'fhd', None),
  ('xizangws', '西藏卫视', '2025558003', '600190403', 'fhd', None),
- ('xjws', '新疆卫视', '2019927403', '600152138', 'fhd', None),
+ ('xjws', '新疆卫视', '2050898603', '600152138', 'fhd', None),
  ('cetv1', 'CETV-1', '2022823801', '600171827', 'fhd', None),
  ('guoxue', '国学频道', '2029360403', '600213139', 'fhd', None),
+ ('gsws', '甘肃卫视', '2025561703', '600190408', 'fhd', None),
 ]
 
 CHANNEL_MAP = {c[0]: {'slug': c[0], 'name': c[1], 'sid': c[2], 'pid': c[3], 'defn': c[4], 'cast': c[5]} for c in CHANNELS}
@@ -2713,11 +2816,41 @@ CHANNEL_MAP = {c[0]: {'slug': c[0], 'name': c[1], 'sid': c[2], 'pid': c[3], 'def
 # 投屏（设备模拟）频道 -> 央视频 live_id
 CAST_LIVE_IDS = {c[0]: c[5] for c in CHANNELS if c[5]}
 
+# v11.2 的 slug 别名表：上游工具/直播源常用「xinjiangws」「cctv16hd」这类长名，
+# 本源的频道表跟 v11.2 共用一个 key 空间，所以在这里做一次归一化，
+# 让外部 M3U / 配置里写长名也能落到正确的频道上。
+ALIAS_MAP = {
+ 'anhuiws': 'ahws', 'beijingws': 'bjws', 'cctv16hd': 'cctv16',
+ 'cctv5plus': 'cctv5p', 'cctvdiyijuchang': 'cctvdyjc',
+ 'cctvfengyunjuchang': 'cctvfyjc', 'cctvhuaijiujuchang': 'cctvhjjc',
+ 'cgtnalaboyu': 'cgtnar', 'cgtneyu': 'cgtnru', 'cgtnfayu': 'cgtnfr',
+ 'cgtnwaiyujilu': 'cgtndoc', 'cgtnxibanyayu': 'cgtnnes',
+ 'chongqingws': 'cqws', 'dongfangws': 'dfws', 'fujiandongnanws': 'dnws',
+ 'guangdongws': 'gdws', 'guangxiws': 'gxws', 'guizhouws': 'gzws',
+ 'hebeiws': 'hebws', 'heilongjiangws': 'hljws', 'hubeiws': 'hbws',
+ 'hunanws': 'hnws', 'jiangsuws': 'jsws', 'jiangxiws': 'jxws',
+ 'jilinws': 'jlws', 'liaoningws': 'lnws', 'neimengguws': 'nmgws',
+ 'ningxiaws': 'nxws', 'qinghaiws': 'qhws', 'shandongws': 'sdws',
+ 'shannxiws': 'saxws', 'shenzhenws': 'szws', 'sichuanws': 'scws',
+ 'tianjinws': 'tjws', 'xinjiangws': 'xjws', 'yunnanws': 'ynws',
+ 'zhejiangws': 'zjws', 'gansuws': 'gsws',
+}
+
 CAST_SLUG_SUFFIX = '_cast'
 
 
+def _canon_slug(slug):
+ """把外部传入的 slug 归一化：小写、剥 .m3u8、走 ALIAS_MAP。"""
+ s = str(slug or '').strip().strip('/').lower()
+ if s.endswith('.m3u8'):
+  s = s[:-5]
+ s = s.split('?')[0].split('#')[0]
+ return ALIAS_MAP.get(s, s)
+
+
 def _base_slug(slug):
- return slug[:-len(CAST_SLUG_SUFFIX)] if slug.endswith(CAST_SLUG_SUFFIX) else slug
+ s = _canon_slug(slug)
+ return s[:-len(CAST_SLUG_SUFFIX)] if s.endswith(CAST_SLUG_SUFFIX) else s
 
 
 def _cast_slug(slug):
@@ -2902,9 +3035,32 @@ def _parse_m3u8(text, base_url):
  return segs
 
 
+# 限流退避：vv11.2 用 ApiFlowLimiter 把 jce/bk 请求间隔拉到 ~1s，
+# 本文件把上象限留在 refresh loop 里，用退避 + 备用通道兜住限流窗口。
+_NATIVE_LIMITER_LOCK = threading.Lock()
+_NATIVE_LAST_CALL = [0.0]
+NATIVE_MIN_INTERVAL = 0.7
+NATIVE_JITTER = 0.25
+
+
+def _native_throttle():
+ """限流闸门：与 v11.2 ApiFlowLimiter 对齐，jce 两次调用之间至少隔 NATIVE_MIN_INTERVAL。"""
+ try:
+  with _NATIVE_LIMITER_LOCK:
+   now = time.time()
+   target = NATIVE_MIN_INTERVAL + random.uniform(0, NATIVE_JITTER)
+   wait = target - (now - _NATIVE_LAST_CALL[0])
+   if wait > 0:
+    time.sleep(wait)
+   _NATIVE_LAST_CALL[0] = time.time()
+ except Exception:
+  pass
+
+
 def _jce_refresh(ch):
  ch.headers = {'User-Agent': UA}
  now = int(time.time())
+ _native_throttle()
  m3u8_url = jce_timeshift_url(ch.pid, ch.sid, now - WINDOW, now, ch.defn)
  st, body, _ = _http('GET', m3u8_url, {'User-Agent': UA}, None, HTTP_TIMEOUT)
  if st < 200 or st >= 300:
@@ -2943,6 +3099,12 @@ def _bk_refresh(ch):
      pass
   except Exception as e:
    last_err = '%s: %s' % (type(e).__name__, e)
+   # 限流时不要写回缓存：签名地址短时效，把限流窗口里的旧地址存下来
+   # 只会让下一轮继续拿 403，圈在死循环里。立刻丢缓存等重取新签名。
+   if _is_rate_limit(str(e)) or _is_rights_restricted(str(e)):
+    try: _BK_URL_CACHE.pop(bk_key, None)
+    except Exception: pass
+    break
    try:
     _BK_URL_CACHE.pop(bk_key, None)
    except Exception:
@@ -2986,13 +3148,20 @@ def _refresh_native(ch):
    # FORCE_BK 频道的 jce CDN 已确认是死链（DeadHostError），
    # 再 fallback 只会白等 jce 超时后抛错，把单次 refresh 拖到 15s+
    if ch.slug in FORCE_BK: raise
-   _log('%s bk failed (%s), fallback jce' % (ch.slug, e))
+   # 限流/版权封锁同样不值得换源重试：bk 自己吐的错，jce 也会吐
+   if _is_rate_limit(str(e)) or _is_rights_restricted(str(e)): raise
    ch.mode = 'jce'
    return _jce_refresh(ch)
  try:
   return _jce_refresh(ch)
  except DeadHostError:
   ch.mode = 'bk'
+  return _bk_refresh(ch)
+ except RateLimitedError:
+  # jce 限流立刻让位给 bk 备用通道——bk 与 jce 是不同后端，
+  # 一边限流另一边常常还有额度，这样播放器不会撞到空窗
+  ch.mode = 'bk'
+  _log('%s jce rate-limited, switch bk' % ch.slug)
   return _bk_refresh(ch)
 
 
@@ -3115,7 +3284,9 @@ def _refresh_loop(ch):
  while time.time() - ch.last_access < IDLE_TIMEOUT:
   ok = _refresh_once(ch)
   fails = 0 if ok else fails + 1
-  time.sleep(REFRESH_INTERVAL if fails < 3 else 5)  # v9.0 失败冷却 5s，快速重试换线路/签名
+  # v9.0 失败冷却 5s（快速重试换线路/签名）；v11.2 用 30s 但那边 refresh 只需 ~1s，
+  # 本源 refresh 实测 1.4-1.7s，冷却一样保持 5s，限流退避交给 _native_throttle
+  time.sleep(REFRESH_INTERVAL if fails < 3 else 5)
 
 
 def _ensure_channel(ch):
@@ -3276,10 +3447,58 @@ class _Net(object):
 DIRECT = False
 _NET = _Net()
 
+# socket 级默认超时：urllib 的 timeout 只管 connect/read，
+# 不覆盖 getaddrinfo。真机 DNS 抖动时解析会一直挂住——
+# 实测 bkliveinfo 传 timeout=8 却耗了 28s（Linux resolver 默认 5s×多次重试），
+# 把单次 refresh 拖到 28s+，播放列表停摆到窗口签名全过期。
+# 这里在出网期间把解析也压到 scoped timeout，让每次「解析失败」变成一次可控的 599。
+#
+# 注意：socket.setdefaulttimeout 是进程级设置，而 refresh / 预取 / 取段三处会并发
+# 调 _http() 且各自的 timeout 不同。直接"设进去-退出恢复"会互相覆盖，
+# 所以这里用引用计数取「当前所有活跃出网调用里的最小值」作为上限：
+# 最慢的那个调用也不会被拖过界，且退出后一定能收敛回 None。
+_DNS_SCOPE_TIMEOUT = 6.0
+_SCOPE_LOCK = threading.Lock()
+_SCOPE_STACK = []
+_SCOPE_BASE = None
+
+
+def _scope_in(seconds):
+ global _SCOPE_BASE
+ with _SCOPE_LOCK:
+  if not _SCOPE_STACK:
+   _SCOPE_BASE = socket.getdefaulttimeout()
+  _SCOPE_STACK.append(float(seconds))
+  socket.setdefaulttimeout(min(_SCOPE_STACK))
+
+
+def _scope_out():
+ global _SCOPE_BASE
+ with _SCOPE_LOCK:
+  if _SCOPE_STACK:
+   _SCOPE_STACK.pop()
+  socket.setdefaulttimeout(min(_SCOPE_STACK) if _SCOPE_STACK else _SCOPE_BASE)
+
+
+class _ScopedTimeout(object):
+ """上下文内压住 socket 默认超时（主要作用于 getaddrinfo）。"""
+
+ def __init__(self, seconds):
+  self.seconds = float(seconds)
+
+ def __enter__(self):
+  _scope_in(self.seconds)
+
+ def __exit__(self, *exc):
+  _scope_out()
+  return False
+
 
 def _http(method, url, headers=None, body=None, timeout=15):
  """统一 HTTP 出口，返回 (status, bytes, headers)。"""
- return _NET.request(method, url, headers, body, timeout)
+ scoped = max(1.0, min(float(timeout or 15), _DNS_SCOPE_TIMEOUT))
+ with _ScopedTimeout(scoped):
+  return _NET.request(method, url, headers, body, timeout)
 
 
 def _one(value):
@@ -3577,8 +3796,8 @@ class Spider(SpiderBase):
 
  def detailContent(self, ids):
   raw = ids[0] if isinstance(ids, (list, tuple)) else ids
-  slug = _one(raw).strip()
-  base = _base_slug(slug)
+  slug = _base_slug(_one(raw))
+  base = slug
   info = CHANNEL_MAP.get(base)
   if not info:
    return {"list": []}
@@ -3619,7 +3838,7 @@ class Spider(SpiderBase):
   return {"page": 1, "pagecount": 1, "limit": len(cards), "total": len(cards), "list": cards}
 
  def playerContent(self, flag, id, vipFlags):
-  slug = _one(id).strip()
+  slug = _base_slug(_one(id))
   if slug.startswith("http://") or slug.startswith("https://"):
    # 外部 m3u8 直链：挂到本代理 type=m3u8 分支，由 _ext_media 展开主表、
    # 把段/密钥 URI 改写为绝对代理地址——否则相对路径(如 ../key、/hls_key/)
@@ -3643,7 +3862,7 @@ class Spider(SpiderBase):
    "parse": 0, "playUrl": "",
    # 自有频道入口也带 type=m3u8 标记：壳/日志可识别该流走本代理 m3u8 链路；
    # _localProxyRaw 中 type=m3u8+slug 组合继续走滚动直播播放列表分支
-"url": self._purl(type="m3u8", slug=slug),
+   "url": self._purl(type="m3u8", slug=slug),
     "header": header,
    }
 
@@ -3707,7 +3926,7 @@ class Spider(SpiderBase):
     # type=m3u8 且带 slug 时不进此分支：那是自有频道入口（type=m3u8&slug=...），
     # 继续往下走滚动直播播放列表，段 URL 已是绝对代理地址无需改写
     return self._ext_media(kind, query)
-   slug = query.get("slug") or query.get("id") or ""
+   slug = _canon_slug(query.get("slug") or query.get("id") or "")
    ch = CHANNEL_STATE.get(slug)
    if ch is None:
     return [404, "text/plain; charset=utf-8", "央视频: 未知频道 " + slug]

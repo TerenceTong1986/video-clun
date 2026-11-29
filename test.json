@@ -2,9 +2,19 @@
  "sites":[
   {
    "key": "py_yangshipin",
-   "name": "cctv",
+   "name": "央视频",
    "type": 3,
    "api": "./py/yangshipin.py"
+  },
+  {
+   "key": "py_shortfilm",
+   "name": "聚合短剧",
+   "type": 3,
+   "api": "./py/shortfilm.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 1,
+   "changeable": 1
   },
   {
    "key": "py_lychee",
@@ -38,6 +48,12 @@
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 1
+  },
+  {
+   "key": "py_Everyone",
+   "name": "人人[py]",
+   "type": 3,
+   "api": "./py/yysub.py"
   },
   {
    "key": "youtube",
