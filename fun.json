@@ -828,7 +828,7 @@
    "name": "玉兔 | 采集",
    "type": 1,
    "api": "https://apiyutu.com/api.php/provide/vod/",
-   "playUrl": "https://yutujx.com/?url=",
+   "playUrl": "https://yutujx.com/?url="
   },
   {
    "key": "森林专场",
